@@ -12,6 +12,7 @@ from .audio import export_audio as do_audio
 from .midi import INSTRUMENTS, export_midi as do_midi
 from .png import export_png as do_png
 from .vision import transcribe_image as do_vision
+from .audio_to_score import transcribe_wav_to_jianpu as do_audio_to_score
 from .harmony import TOPICS as HARMONY_TOPICS, read_topic as read_harmony_topic
 from .drums import (DRUM_KITS, DRUM_VOICES, default_drum_pattern, DrumPattern,
                     export_drum_midi as do_drum_midi, export_drum_audio as do_drum_audio)
@@ -183,6 +184,52 @@ def transcribe_image(image: str, output: str = 'output/vision_draft.jianpu', mod
     protected_save(p,text_from_score(score),overwrite)
     return {'draft':str(p),'issues':score.validate(),'uncertainty':uncertainty,
             'warning':'Visual notation extraction is fallible. Verify every measure against the image.'}
+
+
+@mcp.tool()
+def transcribe_audio(
+    audio_path: str,
+    output: str = 'transcribed.jianpu',
+    title: str = '听音识谱草稿',
+    key: str = 'C',
+    bpm: int = 120,
+    numerator: int = 4,
+    denominator: int = 4,
+    quantum: float = 0.5,
+    overwrite: bool = False,
+) -> dict:
+    """Offline monophonic WAV-to-jianpu transcription using pure numpy + wave.
+    Writes a validated editable .jianpu draft; never overwrites existing files unless overwrite=true.
+    """
+    src = file_path(audio_path)
+    out = file_path(output)
+    if out.exists() and not overwrite:
+        raise FileExistsError(f'{out} already exists. Set overwrite=true only after confirmation.')
+    result = do_audio_to_score(
+        src,
+        title=title,
+        key=key,
+        bpm=bpm,
+        numerator=numerator,
+        denominator=denominator,
+        quantum=quantum,
+    )
+    protected_save(out, result['source_text'], overwrite)
+    return {
+        'path': str(out),
+        'title': result['title'],
+        'key': result['key'],
+        'bpm': result['bpm'],
+        'numerator': result['numerator'],
+        'denominator': result['denominator'],
+        'note_count': result['note_count'],
+        'bar_count': result['bar_count'],
+        'duration_sec': result['duration_sec'],
+        'pitch_min': result['pitch_min'],
+        'pitch_max': result['pitch_max'],
+        'confidence': result['confidence'],
+        'source_text': result['source_text'],
+    }
 
 
 def load_arrangement_scoped(path: str):

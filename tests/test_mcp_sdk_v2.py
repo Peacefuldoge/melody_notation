@@ -48,8 +48,8 @@ def fake_sdk(monkeypatch):
 def test_sdk_v2_tools_register_and_start(fake_sdk, tmp_path: Path):
     service = importlib.import_module("melody_notation.mcp_server")
     assert service.mcp.name == "Melody Notation"
-    assert len(service.mcp.tools) == 31
-    assert {"list_instruments", "create_score", "create_drum_pattern", "create_arrangement"} <= set(service.mcp.tools)
+    assert len(service.mcp.tools) == 32
+    assert {"list_instruments", "create_score", "create_drum_pattern", "create_arrangement", "transcribe_audio"} <= set(service.mcp.tools)
     service.ROOT = tmp_path
     result = service.create_drum_pattern("empty.drum")
     assert Path(result["path"]).exists()

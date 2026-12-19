@@ -14,7 +14,10 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 import sys
 import os
+import threading
 import traceback
+import wave
+import numpy as np
 
 from PySide6.QtCore import Qt, Signal, QObject, QSize, QSettings, QUrl, QRectF, QTimer, QEvent
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QIcon, QShortcut, QKeySequence
@@ -25,13 +28,15 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QCheckBox, QTreeWidget, QTreeWidgetItem, QLineEdit, QTabWidget,
     QFileDialog, QInputDialog, QMessageBox, QGroupBox, QFormLayout, QStackedWidget,
     QTableWidget, QTableWidgetItem, QHeaderView, QGraphicsView, QGraphicsScene, QGraphicsPathItem,
-    QSlider, QMenu, QSizePolicy, QAbstractItemView, QFrame, QListWidget, QListWidgetItem, QAbstractSpinBox
+    QSlider, QMenu, QSizePolicy, QAbstractItemView, QFrame, QListWidget, QListWidgetItem, QAbstractSpinBox,
+    QDialog, QDialogButtonBox
 )
 
 from . import __version__
 from .core import parse_text, text_from_score, blank_score_text
 from .editing import (DURATIONS, update_note, insert_note, delete_note,
-                      add_slur, clear_slur, get_note)
+                      add_slur, clear_slur, get_note,
+                      bar_beat_status, reflow_measures, smart_insert_note)
 from .png import render_score, export_png
 from .drums import (DrumPattern, default_drum_pattern, DRUM_VOICES, DRUM_LABELS,
                     DRUM_KITS, render_drum_pattern, export_drum_audio, export_drum_midi)
@@ -108,7 +113,7 @@ class ScoreCanvas(QWidget):
         # width, while retaining a legible minimum zoom for dense systems.
         # If the editor gets narrower than this floor, horizontal scrolling
         # takes over rather than shrinking notation indefinitely.
-        readable_scale = {2: .75, 3: .65, 4: .55, 5: .50}.get(bars_per_row, .55)
+        readable_scale = {0: .65, 2: .75, 3: .65, 4: .55, 5: .50}.get(bars_per_row, .55)
         self.setMinimumWidth(max(300, round(self.image.width() * readable_scale) + 28)
                              if self.image.width() > 1200 else 300)
         self._layout_image()
@@ -188,11 +193,21 @@ class ScoreEditor(QWidget):
         layout = QVBoxLayout(self);layout.setContentsMargins(12,12,12,12);layout.setSpacing(8)
         toolbar = QWidget();tools=row()
         name = QLabel('简谱');name.setObjectName('Header');tools.addWidget(name)
+        self.beat_status_label = QLabel('')
+        self.beat_status_label.setObjectName('Muted')
+        self.beat_status_label.setProperty('_melody_no_translate', True)
+        tools.addWidget(self.beat_status_label)
         tools.addStretch(1)
-        tools.addWidget(ui_button('＋ 添加音符', self.insert_after))
+        tools.addWidget(ui_button('＋ 添加音符', self.smart_add_note))
+        self.reflow_button = ui_button('整理小节', self.reflow_score)
+        tools.addWidget(self.reflow_button)
         tools.addWidget(QLabel('每行小节'))
-        self.bars = QComboBox();self.bars.addItems(['2','3','4','5']);self.bars.setCurrentText('3')
-        self.bars.currentTextChanged.connect(self._set_bars);tools.addWidget(self.bars)
+        self.bars = QComboBox()
+        self.bars.addItem('自动', 0)
+        for count in (2, 3, 4, 5):
+            self.bars.addItem(str(count), count)
+        self.bars.setCurrentIndex(self.bars.findData(3))
+        self.bars.currentIndexChanged.connect(self._set_bars);tools.addWidget(self.bars)
         self.toggle_source = ui_button('显示源码', self._toggle_source)
         tools.addWidget(self.toggle_source);toolbar.setLayout(tools);layout.addWidget(toolbar)
         self.scroll = QScrollArea();self.scroll.setWidgetResizable(True)
@@ -228,7 +243,7 @@ class ScoreEditor(QWidget):
         if self.source_dirty:
             self.error_message.emit('录制前请先应用源码，避免覆盖尚未保存的源码修改。')
             return False
-        self._record_session=PerformanceSession(self.score)
+        self._record_session=PerformanceSession(self.score, quantum=self.keyboard_panel.recording_quantum())
         self._record_next_preview=0.0
         self._record_preview_timer.stop()
         self.source.setReadOnly(True)
@@ -328,8 +343,14 @@ class ScoreEditor(QWidget):
         if self._updating_source:return
         self.source_dirty = True;self.changed.emit()
 
-    def _set_bars(self, text):
-        self.bars_per_row=int(text);self.draw()
+    def _set_bars(self, *_):
+        data = self.bars.currentData()
+        if data is not None:
+            self.bars_per_row = int(data)
+        else:
+            text = self.bars.currentText()
+            self.bars_per_row = 0 if text in ('自动', 'Auto') else int(text)
+        self.draw()
 
     def _toggle_source(self):
         on=not self.source_panel.isVisible()
@@ -341,7 +362,21 @@ class ScoreEditor(QWidget):
     def _choose_note(self, bar, note):
         self.selected_note=(bar,note);self.selection_changed.emit();self.draw()
 
+    def _update_beat_status(self):
+        if not self.score.measures:
+            self.beat_status_label.setText('')
+            return
+        bar_no = self.selected_note[0] if self.selected_note else len(self.score.measures)
+        bar_no = max(1, min(bar_no, len(self.score.measures)))
+        used, cap, _ = bar_beat_status(self.score, bar_no)
+        lang = self.property('_melody_language') or 'zh'
+        if lang == 'en':
+            self.beat_status_label.setText(f'Bar {bar_no}: {used:g} / {cap:g} beats')
+        else:
+            self.beat_status_label.setText(f'第 {bar_no} 小节: {used:g} / {cap:g} 拍')
+
     def draw(self):
+        self._update_beat_status()
         self.canvas.set_score(self.score,self.selected_note,self.theme,self.bars_per_row)
         self.canvas.update()
 
@@ -406,16 +441,33 @@ class ScoreEditor(QWidget):
         self.mutate(lambda s:update_note(s,*self.selected_note,degree=degree,octave=octave,
                  beats=beats,accidental=accidental,ornament=ornament))
 
+    def reflow_score(self):
+        self.mutate(reflow_measures)
+
+    def smart_add_note(self):
+        if self.keyboard_panel.record.isChecked():
+            self.error_message.emit('录制中请先结束录制，再添加音符。');return
+        if self.source_dirty:
+            self.error_message.emit('源码尚未应用，请先按 Ctrl+Enter 更新谱面。')
+            return
+        try:
+            new_score, bar, idx = smart_insert_note(self.score)
+            self.set_model(new_score)
+            self.selected_note = (bar, idx)
+            self.selection_changed.emit()
+            self.draw()
+        except Exception as exc:
+            self.error_message.emit(str(exc))
+
     def insert_after(self):
         if self.keyboard_panel.record.isChecked():
             self.error_message.emit('录制中请先结束录制，再插入音符。');return
-        # Blank new scores have no selectable notes yet. Insert the first one
-        # directly, then focus it so inspector edits work immediately.
+        # Blank new scores or unselected state use smart_insert_note so we never
+        # accidentally create an overfull red measure.
         if self.selected_note is None:
-            bar=max(1,len(self.score.measures))
-            note=len(self.score.measures[bar-1]) if self.score.measures else 0
-        else:
-            bar,note=self.selected_note
+            self.smart_add_note()
+            return
+        bar,note=self.selected_note
         if self.source_dirty:
             self.error_message.emit('源码尚未应用，请先按 Ctrl+Enter 更新谱面。')
             return
@@ -1407,6 +1459,418 @@ class AsyncVisionSignals(QObject):
     ready=Signal(object,str,str)
 
 
+class AsyncTranscribeSignals(QObject):
+    ready=Signal(int,object,object,str)
+
+
+TRANSCRIBE_KEYS=('C','G','D','A','E','B','F','Bb','Eb','Ab','Db','Gb')
+TRANSCRIBE_TIMES=('4/4','3/4','2/4','6/8')
+
+
+class AudioTranscribeDialog(QDialog):
+    """Offline monophonic WAV / microphone audio-to-jianpu transcription dialog."""
+
+    SAMPLE_RATE=22050
+
+    def __init__(self, parent=None, *, theme='light', language='zh',
+                 start_dir: Path | None = None, native_material=True,
+                 executor: ThreadPoolExecutor | None = None):
+        super().__init__(parent)
+        self.theme=theme
+        self.language=language
+        self._zh=(language!='en')
+        self._start_dir=Path(start_dir) if start_dir else Path.home()
+        self._executor=executor or ThreadPoolExecutor(max_workers=1)
+        self._owns_executor=(executor is None)
+        self._temp_dir=TemporaryDirectory(prefix='melody-a2s-')
+        self._signals=AsyncTranscribeSignals(self)
+        self._signals.ready.connect(self._on_transcription_ready)
+        self._job_id=0
+        self._closed=False
+        self._active_wav_path: Path | None = None
+        self.result_score=None
+        self.result_info: dict | None = None
+
+        self._recording=False
+        self._mic_stream=None
+        self._mic_lock=threading.Lock()
+        self._mic_chunks: list[np.ndarray] = []
+        self._rec_start=0.0
+        self._mic_timer=QTimer(self)
+        self._mic_timer.setInterval(100)
+        self._mic_timer.timeout.connect(self._update_elapsed)
+
+        self.setObjectName('AudioTranscribeDialog')
+        self.setWindowTitle('听音识谱（麦克风 / WAV）' if self._zh else 'Audio to Score (Mic / WAV)')
+        self.setMinimumWidth(580)
+        self.setModal(True)
+        self.setStyleSheet(stylesheet(theme))
+
+        lay=QVBoxLayout(self)
+        lay.setContentsMargins(22,20,22,18)
+        lay.setSpacing(12)
+
+        header=QLabel('听音识谱（离线单音）' if self._zh else 'Offline Audio-to-Score (Monophonic)')
+        header.setObjectName('Header')
+        lay.addWidget(header)
+        hint=QLabel(
+            '支持导入本地 WAV 文件或使用麦克风实时录制单音旋律，自动识别音高并量化为可编辑简谱草稿。'
+            if self._zh else
+            'Import a local WAV file or record a monophonic melody with your microphone to generate an editable numbered score draft.'
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName('Muted')
+        lay.addWidget(hint)
+
+        # Score parameters
+        params_box=QGroupBox('曲谱参数' if self._zh else 'Score parameters')
+        form=QFormLayout(params_box)
+        form.setSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+
+        self.title_input=QLineEdit('听音识谱草稿' if self._zh else 'Audio Draft')
+        form.addRow('标题' if self._zh else 'Title', self.title_input)
+
+        meta_row=QHBoxLayout()
+        meta_row.setContentsMargins(0,0,0,0)
+        meta_row.setSpacing(10)
+        self.key_select=QComboBox()
+        self.key_select.addItems(list(TRANSCRIBE_KEYS))
+        self.bpm_spin=QSpinBox()
+        self.bpm_spin.setRange(20,400)
+        self.bpm_spin.setValue(120)
+        self.time_select=QComboBox()
+        self.time_select.addItems(list(TRANSCRIBE_TIMES))
+        meta_row.addWidget(QLabel('调号' if self._zh else 'Key'))
+        meta_row.addWidget(self.key_select)
+        meta_row.addWidget(QLabel('速度 BPM' if self._zh else 'BPM'))
+        meta_row.addWidget(self.bpm_spin)
+        meta_row.addWidget(QLabel('拍号' if self._zh else 'Meter'))
+        meta_row.addWidget(self.time_select)
+        meta_row.addStretch(1)
+        form.addRow('节拍与调性' if self._zh else 'Key & Meter', meta_row)
+
+        self.quantum_select=QComboBox()
+        grid_options=(
+            (('常规 1/2拍', 0.5), ('精细 1/4拍', 0.25), ('超精细 1/8拍', 0.125))
+            if self._zh else
+            (('Normal 1/2 beat', 0.5), ('Fine 1/4 beat', 0.25), ('Ultra-fine 1/8 beat', 0.125))
+        )
+        for q_label, q_val in grid_options:
+            self.quantum_select.addItem(q_label, q_val)
+        self.quantum_select.setCurrentIndex(0)
+        form.addRow('量化精度' if self._zh else 'Quantization grid', self.quantum_select)
+        lay.addWidget(params_box)
+
+        # Input mode cards: WAV import + Microphone recording
+        modes_row=QHBoxLayout()
+        modes_row.setSpacing(12)
+
+        wav_box=QGroupBox('导入本地 WAV 文件' if self._zh else 'Import local WAV file')
+        wav_lay=QVBoxLayout(wav_box)
+        wav_lay.setSpacing(8)
+        wav_btn_row=QHBoxLayout()
+        wav_btn_row.setSpacing(8)
+        self.pick_wav_button=QPushButton('选择 WAV 文件…' if self._zh else 'Choose WAV…')
+        self.pick_wav_button.clicked.connect(self._choose_wav)
+        self.retranscribe_button=QPushButton('按当前参数重识' if self._zh else 'Re-run')
+        self.retranscribe_button.setEnabled(False)
+        self.retranscribe_button.clicked.connect(self._retranscribe_current)
+        wav_btn_row.addWidget(self.pick_wav_button)
+        wav_btn_row.addWidget(self.retranscribe_button)
+        wav_lay.addLayout(wav_btn_row)
+        self.wav_label=QLabel('尚未选择 WAV 文件' if self._zh else 'No WAV file selected')
+        self.wav_label.setObjectName('Muted')
+        self.wav_label.setWordWrap(True)
+        wav_lay.addWidget(self.wav_label)
+        modes_row.addWidget(wav_box,1)
+
+        mic_box=QGroupBox('麦克风录音' if self._zh else 'Microphone recording')
+        mic_lay=QVBoxLayout(mic_box)
+        mic_lay.setSpacing(8)
+        mic_ctrl=QHBoxLayout()
+        mic_ctrl.setSpacing(8)
+        self.mic_button=QPushButton('● 开始录音' if self._zh else '● Start recording')
+        self.mic_button.setObjectName('RecordButton')
+        self.mic_button.clicked.connect(self.toggle_recording)
+        self.elapsed_label=QLabel('00:00.0')
+        self.elapsed_label.setObjectName('Muted')
+        mic_ctrl.addWidget(self.mic_button)
+        mic_ctrl.addWidget(self.elapsed_label)
+        mic_ctrl.addStretch(1)
+        mic_lay.addLayout(mic_ctrl)
+        self.mic_hint=QLabel('22050 Hz 单声道，停止后自动识谱' if self._zh else '22050 Hz mono; transcribes on stop')
+        self.mic_hint.setObjectName('Muted')
+        self.mic_hint.setWordWrap(True)
+        mic_lay.addWidget(self.mic_hint)
+        modes_row.addWidget(mic_box,1)
+        lay.addLayout(modes_row)
+
+        # Recognition summary & preview
+        self.summary_label=QLabel(
+            '请选择 WAV 文件或点击开始录音。' if self._zh else 'Select a WAV file or start microphone recording.'
+        )
+        self.summary_label.setObjectName('Muted')
+        self.summary_label.setWordWrap(True)
+        lay.addWidget(self.summary_label)
+
+        self.preview_edit=QPlainTextEdit()
+        self.preview_edit.setReadOnly(True)
+        self.preview_edit.setFont(QFont('Consolas',11))
+        self.preview_edit.setMinimumHeight(140)
+        self.preview_edit.setPlaceholderText(
+            '识别后的简谱预览将显示在这里…' if self._zh else 'Transcribed jianpu preview will appear here…'
+        )
+        lay.addWidget(self.preview_edit,1)
+
+        footer=QDialogButtonBox()
+        self.open_button=QPushButton('打开为新简谱' if self._zh else 'Open as new score')
+        self.open_button.setObjectName('Primary')
+        self.open_button.setEnabled(False)
+        self.cancel_button=QPushButton('取消' if self._zh else 'Cancel')
+        footer.addButton(self.open_button, QDialogButtonBox.ButtonRole.AcceptRole)
+        footer.addButton(self.cancel_button, QDialogButtonBox.ButtonRole.RejectRole)
+        self.open_button.clicked.connect(self.accept)
+        self.cancel_button.clicked.connect(self.reject)
+        lay.addWidget(footer)
+
+        apply_native_chrome(self, theme, enabled=native_material)
+
+    def _current_meter(self) -> tuple[int, int]:
+        num_s, den_s = self.time_select.currentText().split('/')
+        return int(num_s), int(den_s)
+
+    def _choose_wav(self):
+        if self._recording:
+            return
+        start = str(self._start_dir if self._start_dir.is_dir() else Path.home())
+        wav_path, _ = QFileDialog.getOpenFileName(
+            self,
+            '选择 WAV 音频文件' if self._zh else 'Select WAV audio file',
+            start,
+            'WAV 音频 (*.wav)' if self._zh else 'WAV audio (*.wav)',
+        )
+        if not wav_path:
+            return
+        path = Path(wav_path)
+        self._active_wav_path = path
+        self.wav_label.setText(path.name)
+        self.retranscribe_button.setEnabled(True)
+        self._start_transcription(path)
+
+    def _retranscribe_current(self):
+        if self._active_wav_path is not None and self._active_wav_path.is_file() and not self._recording:
+            self._start_transcription(self._active_wav_path)
+
+    def _on_mic_audio(self, indata, frames, time_info, status):
+        with self._mic_lock:
+            if self._recording:
+                self._mic_chunks.append(np.array(indata[:, 0], dtype=np.float32, copy=True))
+
+    def _update_elapsed(self):
+        if not self._recording:
+            return
+        sec = max(0.0, perf_counter() - self._rec_start)
+        mins = int(sec // 60)
+        rem = sec - mins * 60
+        self.elapsed_label.setText(f'{mins:02d}:{rem:04.1f}')
+
+    def toggle_recording(self):
+        if self._recording:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    def start_recording(self):
+        try:
+            import sounddevice as sd
+        except ImportError:
+            msg = (
+                '未安装可选依赖 sounddevice，无法使用麦克风录音；你仍可导入本地 WAV 文件进行离线识谱。'
+                if self._zh else
+                'Optional dependency sounddevice is not installed. You can still import a local WAV file.'
+            )
+            self.summary_label.setText(msg)
+            QMessageBox.warning(self, '麦克风不可用' if self._zh else 'Microphone unavailable', msg)
+            return
+        try:
+            with self._mic_lock:
+                self._mic_chunks = []
+                self._recording = True
+            stream = sd.InputStream(
+                samplerate=self.SAMPLE_RATE,
+                channels=1,
+                dtype='float32',
+                callback=self._on_mic_audio,
+            )
+            stream.start()
+        except Exception as exc:
+            with self._mic_lock:
+                self._recording = False
+                self._mic_chunks = []
+            msg = (
+                f'无法启动麦克风录音：{exc}\n请检查音频输入设备权限，或改用本地 WAV 文件导入。'
+                if self._zh else
+                f'Could not open microphone: {exc}\nCheck input device permissions or import a local WAV file.'
+            )
+            self.summary_label.setText(msg)
+            QMessageBox.warning(self, '麦克风不可用' if self._zh else 'Microphone unavailable', msg)
+            return
+
+        self._mic_stream = stream
+        self._rec_start = perf_counter()
+        self.elapsed_label.setText('00:00.0')
+        self._mic_timer.start()
+        self.pick_wav_button.setEnabled(False)
+        self.retranscribe_button.setEnabled(False)
+        self.open_button.setEnabled(False)
+        self.mic_button.setText('■ 停止录音并识谱' if self._zh else '■ Stop & transcribe')
+        self.mic_button.setObjectName('RecordingActive')
+        self.mic_button.style().unpolish(self.mic_button)
+        self.mic_button.style().polish(self.mic_button)
+        self.summary_label.setText(
+            '正在录音… 请清晰演奏或哼唱单音旋律。' if self._zh else 'Recording… play or hum a clear monophonic melody.'
+        )
+
+    def _close_mic_stream(self):
+        self._mic_timer.stop()
+        with self._mic_lock:
+            self._recording = False
+        stream = self._mic_stream
+        self._mic_stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+    def stop_recording(self):
+        self._close_mic_stream()
+        self.pick_wav_button.setEnabled(True)
+        self.mic_button.setText('● 开始录音' if self._zh else '● Start recording')
+        self.mic_button.setObjectName('RecordButton')
+        self.mic_button.style().unpolish(self.mic_button)
+        self.mic_button.style().polish(self.mic_button)
+
+        with self._mic_lock:
+            chunks = list(self._mic_chunks)
+            self._mic_chunks = []
+
+        if not chunks:
+            self.summary_label.setText(
+                '未采集到音频数据，请检查麦克风后重试。' if self._zh else 'No audio captured; check microphone and try again.'
+            )
+            return
+
+        audio = np.concatenate(chunks)
+        pcm = np.clip(audio, -1.0, 1.0)
+        pcm_i16 = (pcm * 32767.0).astype('<i2')
+        wav_path = Path(self._temp_dir.name) / f'mic_take_{self._job_id + 1}.wav'
+        with wave.open(str(wav_path), 'wb') as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self.SAMPLE_RATE)
+            wf.writeframes(pcm_i16.tobytes())
+
+        self._active_wav_path = wav_path
+        self.wav_label.setText('麦克风录音（临时 WAV）' if self._zh else 'Mic recording (temp WAV)')
+        self.retranscribe_button.setEnabled(True)
+        self._start_transcription(wav_path)
+
+    def _start_transcription(self, wav_path: Path):
+        self._job_id += 1
+        job_id = self._job_id
+        title = self.title_input.text().strip() or ('听音识谱草稿' if self._zh else 'Audio Draft')
+        key = self.key_select.currentText()
+        bpm = int(self.bpm_spin.value())
+        numerator, denominator = self._current_meter()
+        quantum = float(self.quantum_select.currentData() or 0.5)
+
+        self.result_score = None
+        self.result_info = None
+        self.open_button.setEnabled(False)
+        self.summary_label.setText(
+            f'正在离线识别 {wav_path.name} …' if self._zh else f'Transcribing {wav_path.name} offline…'
+        )
+
+        def worker():
+            from .audio_to_score import transcribe_wav_to_score
+            return transcribe_wav_to_score(
+                wav_path,
+                title=title,
+                key=key,
+                bpm=bpm,
+                numerator=numerator,
+                denominator=denominator,
+                quantum=quantum,
+            )
+
+        future = self._executor.submit(worker)
+
+        def done(f):
+            try:
+                score, info = f.result()
+                self._signals.ready.emit(job_id, score, info, '')
+            except Exception as exc:
+                self._signals.ready.emit(job_id, None, None, str(exc))
+
+        future.add_done_callback(done)
+
+    def _on_transcription_ready(self, job_id: int, score, info, err: str):
+        if self._closed or job_id != self._job_id:
+            return
+        if err:
+            self.result_score = None
+            self.result_info = None
+            self.open_button.setEnabled(False)
+            self.preview_edit.clear()
+            self.summary_label.setText(
+                f'识别失败：{err}' if self._zh else f'Transcription failed: {err}'
+            )
+            return
+
+        from .audio_to_score import midi_pitch_label
+        self.result_score = score
+        self.result_info = info
+        p_min = midi_pitch_label(info.get('pitch_min'))
+        p_max = midi_pitch_label(info.get('pitch_max'))
+        conf_pct = round(float(info.get('confidence', 0.0)) * 100)
+        if self._zh:
+            self.summary_label.setText(
+                f"识别完成：{info['note_count']} 个音符 · {info['bar_count']} 小节 · "
+                f"音域 {p_min}–{p_max} · 置信度 {conf_pct}%"
+            )
+        else:
+            self.summary_label.setText(
+                f"Done: {info['note_count']} notes · {info['bar_count']} bars · "
+                f"Range {p_min}–{p_max} · Confidence {conf_pct}%"
+            )
+        self.preview_edit.setPlainText(info['source_text'])
+        self.open_button.setEnabled(True)
+
+    def _cleanup(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._job_id += 1
+        self._close_mic_stream()
+        if self._owns_executor:
+            self._executor.shutdown(wait=False)
+        try:
+            self._temp_dir.cleanup()
+        except Exception:
+            pass
+
+    def done(self, result: int):
+        self._cleanup()
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._cleanup()
+        super().closeEvent(event)
+
+
 from .preview_engine import render_preview
 from .playback import WindowsMCIPlayer, PlaybackError
 
@@ -1791,12 +2255,14 @@ class MelodyMainWindow(QMainWindow):
             if shortcut:action.setShortcut(QKeySequence(shortcut))
         file_.addSeparator()
         file_.addAction('图片识谱（Beta）',self.open_ocr)
+        self.audio_transcribe_action=file_.addAction('听音识谱（麦克风 / WAV）',self.open_audio_transcribe)
         samples=file_.addMenu('内置示例')
         for filename,label in [('shanfeng.jianpu','山风'),('huang.jianpu','荒'),
                                ('visual_demo.jianpu','可视化示例'),('chiptune_ornaments.jianpu','像素冒险'),('yueguang.jianpu','月光（图片样例）')]:
             samples.addAction(label,lambda checked=False,name=filename:self.open_sample(name))
         edit=bar.addMenu('编辑')
         for text,fn,shortcut in [('撤销',self.undo,'Ctrl+Z'),('重做',self.redo,'Ctrl+Y'),
+                                 ('整理小节',self.reflow_current_score,None),
                                  ('检查节拍 / 文件',self.validate_current,None)]:
             action=edit.addAction(text);action.triggered.connect(fn)
             if shortcut:action.setShortcut(QKeySequence(shortcut))
@@ -1892,6 +2358,9 @@ class MelodyMainWindow(QMainWindow):
         self.inspector_toggle.setToolTip('展开／收起属性面板' if self.language=='zh' else 'Toggle properties panel')
         self.help_button.setToolTip('帮助 F1' if self.language=='zh' else 'Help F1')
         self.settings_button.setToolTip('设置' if self.language=='zh' else 'Settings')
+        self.audio_transcribe_action.setText(
+            '听音识谱（麦克风 / WAV）' if self.language=='zh' else 'Audio to Score (Mic / WAV)'
+        )
         self.settings.setValue('language',self.language)
 
     def show_settings(self):
@@ -2402,6 +2871,12 @@ class MelodyMainWindow(QMainWindow):
         doc=self._doc()
         if doc and hasattr(doc.widget,'redo'):doc.widget.redo()
 
+    def reflow_current_score(self):
+        doc=self._doc()
+        if doc is None or doc.kind!='jianpu':
+            return
+        doc.widget.reflow_score()
+
     def validate_current(self):
         doc=self._doc()
         if doc is None:return
@@ -2466,6 +2941,24 @@ class MelodyMainWindow(QMainWindow):
         self.statusBar().showMessage('识谱草稿已生成，必须逐小节核对后再保存。',10000)
         if uncertainty:
             QMessageBox.warning(self,'请检查识谱结果',uncertainty)
+
+    def open_audio_transcribe(self):
+        dialog=AudioTranscribeDialog(
+            self,
+            theme=self.theme,
+            language=self.language,
+            start_dir=self._preferred_dir(),
+            native_material=self.native_material,
+            executor=self._executor,
+        )
+        if dialog.exec()!=QDialog.DialogCode.Accepted or dialog.result_score is None:
+            return
+        score=dialog.result_score
+        editor=ScoreEditor(score)
+        doc=OpenDocument(None,'jianpu',editor,True,score.title+'（听音识谱）')
+        self._add_doc(doc)
+        self._update_tab_labels()
+        self.statusBar().showMessage('听音识谱草稿已生成，请逐小节核对后再保存。',10000)
 
     def _on_audio_position(self,ms):
         if not self._seek_dragging:self.scrubber.setValue(ms)

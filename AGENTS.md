@@ -48,3 +48,9 @@ This instruction does not supersede user requests or project code safety rules.
 
 - `.drum` v2 `hits` keys are persistent track IDs, not synth voice names. For sound synthesis always iterate `pattern.tracks` and resolve `track.sound` to `kick`/`snare`/`hihat` before invoking `render_drum_hit`.
 - Keep tests for customized/deleted/renamed tracks when changing audio preview, export, arrangement or the GUI.
+
+## Android sibling repository (`../melody_notation_android`) guardrails
+
+- When modifying the Android sibling repo (`C:\Users\student\Work\melody_notation_android`), also read and follow its `AGENTS.md`.
+- **Read definitions before writing calls**: Never guess Kotlin property/method names or signatures from memory in large files (`WorkspaceViewModel.kt`, `MelodyWorkstationScreen.kt`, etc.). Before asking the user to push when local JDK/SDK is absent, statically audit every added/changed Kotlin symbol, import, brace balance, and `android_bridge.py` <-> `PythonBridge.kt` contract, and run `pytest -p no:cacheprovider -v python_tests`.
+- **Android hardware & layout safety**: Do not silently swallow audio/bridge exceptions; keep live piano on reliable `MODE_STREAM` + `USAGE_MEDIA` audio; dynamically scan Android system CJK fonts in `png.py` and avoid duplicate icon+Unicode labels; design all screens to remain vertically scrollable and uncluttered at phone landscape heights (360–420dp).

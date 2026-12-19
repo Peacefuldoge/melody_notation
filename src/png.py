@@ -4,6 +4,7 @@ All coordinates are in the original PIL image; GUI scales the image and hitboxes
 This is intentionally a compact notation layout, not a full music-engraving program.
 """
 from __future__ import annotations
+import math
 from math import sin, pi
 from pathlib import Path
 import os
@@ -76,29 +77,69 @@ def _curve(draw, p0, p1, color='#54547a', width=3):
 
 def score_measure_layout(score: Score, bars_per_row: int, width: int,
                          margin: int = 68) -> tuple[list[tuple[int, float, float]], int, int]:
-    """Lay out exactly ``bars_per_row`` measures on each full score system.
+    """Lay out measures across score systems.
 
-    The dropdown represents an explicit number of measures per row, not an
-    upper bound.  If the requested measures need more horizontal space than
-    ``width``, widen the score paper instead of silently wrapping early or
-    squeezing notes until the glyphs overlap.  The viewer can scroll or zoom.
-
-    An incomplete last system is left-aligned rather than stretching its
-    remaining one or two measures across the entire paper.
+    When ``bars_per_row`` is in ``1..8``, each full system holds strictly
+    ``bars_per_row`` measures (expanding paper width if dense bars need room).
+    When ``bars_per_row == 0`` (Auto Wrap by density), measures pack greedily
+    up to ``width`` (at most 4 bars/row for normal bars, fewer when dense),
+    keeping page width clean and consistent.
     """
-    if not 1 <= bars_per_row <= 8:
-        raise ValueError('bars_per_row should be 1..8')
+    if not 0 <= bars_per_row <= 8:
+        raise ValueError('bars_per_row should be 0..8')
     # 62px per note provides a readable minimum for accidentals, ornaments,
-    # dots and note-selection hotspots at the renderer's 36px font size.
+    # dots, prolongation dashes, and note-selection hotspots at 36px font size.
     widths = [max(215.0, 36.0 + 62.0 * len(bar)) for bar in score.measures]
+    max_inside = float(width - 2 * margin)
+    if bars_per_row == 0:
+        systems: list[list[int]] = []
+        current: list[int] = []
+        cur_w = 0.0
+        for idx, w in enumerate(widths):
+            if current and (len(current) >= 4 or cur_w + w > max_inside):
+                systems.append(current)
+                current = [idx]
+                cur_w = w
+            else:
+                current.append(idx)
+                cur_w += w
+        if current:
+            systems.append(current)
+        if not systems:
+            systems = [[]]
+        inside = max(max_inside,
+                     max((sum(widths[i] for i in system) for system in systems), default=0.0))
+        render_width = int(round(inside + 2 * margin))
+        positions: list[tuple[int, float, float]] = [(0, 0.0, 0.0)] * len(widths)
+        for row_no, system in enumerate(systems):
+            if not system:
+                continue
+            used = sum(widths[i] for i in system)
+            is_last_short = (len(systems) > 1 and row_no == len(systems) - 1
+                             and len(system) < 4 and used < inside * 0.85)
+            if is_last_short:
+                available = min(inside, max(used, inside * len(system) / 4.0))
+            else:
+                available = inside
+            extra = max(0.0, available - used)
+            weights = [max(1, len(score.measures[i])) for i in system]
+            weight_total = sum(weights)
+            x = float(margin)
+            for k, index in enumerate(system):
+                measure_width = widths[index] + extra * weights[k] / weight_total
+                right = x + measure_width
+                positions[index] = (row_no, x, right)
+                x = right
+        return positions, max(1, len(systems)), render_width
+
     systems = [list(range(start, min(start + bars_per_row, len(widths))))
                for start in range(0, len(widths), bars_per_row)]
     # There can be no empty systems even when drawing an empty new score.
-    inside = max(float(width - 2 * margin),
+    inside = max(max_inside,
                  max((sum(widths[i] for i in system) for system in systems),
                      default=0.0))
     render_width = int(round(inside + 2 * margin))
-    positions: list[tuple[int, float, float]] = [(0, 0.0, 0.0)] * len(widths)
+    positions = [(0, 0.0, 0.0)] * len(widths)
     for row_no, system in enumerate(systems):
         used = sum(widths[i] for i in system)
         # Full systems are justified.  The last incomplete system keeps a
@@ -140,7 +181,7 @@ def render_score(score: Score, bars_per_row: int = 3, selected: tuple[int,int] |
     if theme not in SCORE_THEMES:
         raise ValueError(f'Unknown score theme: {theme!r}')
     colors = SCORE_THEMES[theme]
-    if not 1 <= bars_per_row <= 8: raise ValueError('bars_per_row should be 1..8')
+    if not 0 <= bars_per_row <= 8: raise ValueError('bars_per_row should be 0..8')
     if width < 800: raise ValueError('width must be >= 800')
     margin=68
     row_h=207
@@ -168,42 +209,97 @@ def render_score(score: Score, bars_per_row: int = 3, selected: tuple[int,int] |
         # A system's start/end barlines share the same vertical extent.
         draw.line((left,top+27,left,top+147),fill=colors['barline'],width=2)
         draw.line((right,top+27,right,top+147),fill=colors['barline'],width=2)
-        total=max(1,len(bar)); step=(cw-36)/total
-        for ni,n in enumerate(bar,1):
-            cx=left+18+step*(ni-.5)
-            boxw=max(32,min(52,step*.89))
-            bounds=(cx-boxw*.5,top+29,cx+boxw*.5,top+149)
-            if selected==(mi+1,ni):
-                draw.rounded_rectangle((bounds[0]-3,bounds[1]-4,bounds[2]+3,bounds[3]+4),
-                                       radius=8,fill=colors['selected_fill'],outline=colors['selected_line'],width=3)
-            # Compact ornament label in the upper-right corner of a selected note.
-            # The melody and octave marks remain visually primary.
-            ornament_symbols = {'tr':'tr', 'mordent':'m', 'lower_mordent':'m↓',
-                                'turn':'∽', 'staccato':'·', 'accent':'>',
-                                'tenuto':'—', 'tremolo':'///'}
+        # Duration-weighted spacing inside the measure with guaranteed non-overlapping slots.
+        inner_left = left + 18.0
+        inner_width = max(36.0, cw - 36.0)
+        note_weights = [max(0.75, math.sqrt(max(0.125, float(n.beats)))) for n in bar]
+        weight_sum = sum(note_weights) if note_weights else 1.0
+        bar_beam_info: list[tuple[float, float, int]] = []  # (cx, beats, beat_group)
+        cursor_x = inner_left
+        beat_offset = 0.0
+        for ni, n in enumerate(bar, 1):
+            slot_w = inner_width * (note_weights[ni - 1] / weight_sum)
+            slot_x0 = cursor_x
+            slot_x1 = cursor_x + slot_w
+            cursor_x = slot_x1
+            beats = float(n.beats)
+            is_prolonged = (beats >= 2.0 and abs(beats - round(beats)) < 1e-5)
+            dash_count = (int(round(beats)) - 1) if is_prolonged else 0
+            if dash_count > 0:
+                # Place note digit in the leading subdivision and spread traditional dashes '-' across the slot.
+                cx = slot_x0 + slot_w / (2.0 * (dash_count + 1))
+                cx = max(slot_x0 + 18.0, min(slot_x1 - 18.0, cx))
+            else:
+                cx = slot_x0 + slot_w * 0.5
+            boxw = max(24.0, min(52.0, slot_w * 0.88))
+            bx0 = max(slot_x0 + 1.0, cx - boxw * 0.5)
+            bx1 = min(slot_x1 - 1.0, cx + boxw * 0.5)
+            if bx1 <= bx0:
+                bx0, bx1 = slot_x0 + 0.5, slot_x1 - 0.5
+            bounds = (bx0, top + 29, bx1, top + 149)
+            if selected == (mi + 1, ni):
+                draw.rounded_rectangle((bounds[0] - 3, bounds[1] - 4, bounds[2] + 3, bounds[3] + 4),
+                                       radius=8, fill=colors['selected_fill'], outline=colors['selected_line'], width=3)
+            ornament_symbols = {'tr': 'tr', 'mordent': 'm', 'lower_mordent': 'm↓',
+                                'turn': '∽', 'staccato': '·', 'accent': '>',
+                                'tenuto': '—', 'tremolo': '///'}
             if n.ornament:
-                draw.text((cx+19,top+12),ornament_symbols.get(n.ornament,n.ornament),
-                          font=small,anchor='lt',fill=colors['ornament'])
-            label=str(n.degree)
-            if n.accidental==1:label='#'+label
-            if n.accidental==-1:label='b'+label
-            draw.text((cx,top+46),label,font=body,anchor='mt',fill=colors['ink'])
-            if n.octave>0:
-                for i in range(min(3,n.octave)):
-                    draw.ellipse((cx-3,top+31-10*i,cx+3,top+37-10*i),fill=colors['octave'])
-            elif n.octave<0:
+                draw.text((cx + 19, top + 12), ornament_symbols.get(n.ornament, n.ornament),
+                          font=small, anchor='lt', fill=colors['ornament'])
+            label = str(n.degree)
+            if n.accidental == 1: label = '#' + label
+            if n.accidental == -1: label = 'b' + label
+            draw.text((cx, top + 46), label, font=body, anchor='mt', fill=colors['ink'])
+            if n.octave > 0:
+                for i in range(min(3, n.octave)):
+                    draw.ellipse((cx - 3, top + 31 - 10 * i, cx + 3, top + 37 - 10 * i), fill=colors['octave'])
+            elif n.octave < 0:
                 for y in _low_octave_dots(n.octave):
-                    draw.ellipse((cx-3,top+y-3,cx+3,top+y+3),fill=colors['octave'])
-            # Underline indicates eighth/sixteenth/thirty-second in jianpu.
-            beats=n.beats
-            for y in _duration_lines(beats):
-                draw.line((cx-13,top+y,cx+13,top+y),fill=colors['ink'],width=2)
-            if beats in (.375,.75,1.5,1.75,.875):
-                draw.ellipse((cx+17,top+66,cx+23,top+72),fill=colors['ink'])
-            if beats>=2:
-                draw.text((cx+19,top+77),f'×{beats:g}',font=small,fill=colors['muted'])
-            locs[(mi+1,ni)]=(cx,top+18,row)
-            hitboxes.append((mi+1,ni,bounds))
+                    draw.ellipse((cx - 3, top + y - 3, cx + 3, top + y + 3), fill=colors['octave'])
+            if beats in (.375, .75, 1.5, 1.75, .875):
+                draw.ellipse((cx + 17, top + 66, cx + 23, top + 72), fill=colors['ink'])
+            if dash_count > 0:
+                span_start = cx + 22.0
+                span_end = slot_x1 - 8.0
+                for d_idx in range(dash_count):
+                    if dash_count == 1:
+                        dx = (span_start + span_end) * 0.5
+                    else:
+                        dx = span_start + (span_end - span_start) * ((d_idx + 0.5) / dash_count)
+                    dx = max(cx + 18.0, min(slot_x1 - 8.0, dx))
+                    draw.line((dx - 6, top + 67, dx + 6, top + 67), fill=colors['ink'], width=3)
+            beat_group = int(math.floor(beat_offset + 1e-6))
+            bar_beam_info.append((cx, beats, beat_group))
+            beat_offset += beats
+            locs[(mi + 1, ni)] = (cx, top + 18, row)
+            hitboxes.append((mi + 1, ni, bounds))
+        # Beat-group beaming: connect duration underlines across consecutive <1 beat notes in the same beat.
+        for level_idx, y_rel in enumerate((92, 99, 106), start=1):
+            run_start_x = None
+            run_end_x = None
+            run_group = None
+            for cx_n, b_n, grp_n in bar_beam_info:
+                lines_n = len(_duration_lines(b_n))
+                if lines_n >= level_idx:
+                    if run_group == grp_n and run_start_x is not None:
+                        run_end_x = cx_n
+                    else:
+                        if run_start_x is not None and run_end_x is not None:
+                            draw.line((run_start_x - 13, top + y_rel, run_end_x + 13, top + y_rel),
+                                      fill=colors['ink'], width=2)
+                        run_start_x = cx_n
+                        run_end_x = cx_n
+                        run_group = grp_n
+                else:
+                    if run_start_x is not None and run_end_x is not None:
+                        draw.line((run_start_x - 13, top + y_rel, run_end_x + 13, top + y_rel),
+                                  fill=colors['ink'], width=2)
+                    run_start_x = None
+                    run_end_x = None
+                    run_group = None
+            if run_start_x is not None and run_end_x is not None:
+                draw.line((run_start_x - 13, top + y_rel, run_end_x + 13, top + y_rel),
+                          fill=colors['ink'], width=2)
         # Put bar numbers below the low-octave dots and time-value lines.
         draw.text((right-10,top+172),f'{mi+1}',font=small,anchor='ra',fill=colors['bar_number'])
         if mi+1 in invalid_bars:

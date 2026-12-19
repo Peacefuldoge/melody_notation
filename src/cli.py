@@ -1,5 +1,6 @@
 """CLI for users and for Codex when MCP is unavailable."""
 import argparse
+import re
 from pathlib import Path
 from .core import parse_text, text_from_score
 from .midi import export_midi, INSTRUMENTS
@@ -20,6 +21,15 @@ def main():
     ocr = commands.add_parser('ocr',help='vision OMR image to editable text (requires API)')
     ocr.add_argument('image'); ocr.add_argument('-o','--output',required=True)
     ocr.add_argument('--model')
+    a2s = commands.add_parser('transcribe-audio', help='offline monophonic WAV to editable .jianpu score')
+    a2s.add_argument('audio', help='input monophonic .wav file')
+    a2s.add_argument('-o', '--output', required=True, help='output .jianpu file')
+    a2s.add_argument('--title', default='听音识谱草稿', help='score title')
+    a2s.add_argument('--key', default='C', help='musical key (default: C)')
+    a2s.add_argument('--bpm', type=int, default=120, help='tempo in BPM (default: 120)')
+    a2s.add_argument('--time', default='4/4', help='time signature like 4/4, 3/4, 6/8 (default: 4/4)')
+    a2s.add_argument('--quantum', type=float, choices=(0.5, 0.25, 0.125), default=0.5,
+                     help='quantization grid in beats: 0.5, 0.25, or 0.125 (default: 0.5)')
     gui = commands.add_parser('gui', help='open PySide6 project workspace')
     gui.add_argument('project', nargs='?', help='optional project folder')
     commands.add_parser('tk-gui', help='open the legacy desktop editor')
@@ -43,6 +53,29 @@ def main():
         s, uncertainty=transcribe_image(args.image,model=args.model)
         Path(args.output).write_text(text_from_score(s),encoding='utf-8')
         print('Created draft',args.output,'\nHuman review required:',uncertainty)
+        return
+    if args.command=='transcribe-audio':
+        sig = re.fullmatch(r'(\d+)\s*/\s*(1|2|4|8|16)', args.time.strip())
+        if not sig:
+            p.error('Invalid --time signature; example: 4/4')
+        from .audio_to_score import transcribe_wav_to_jianpu
+        result = transcribe_wav_to_jianpu(
+            args.audio,
+            title=args.title,
+            key=args.key,
+            bpm=args.bpm,
+            numerator=int(sig.group(1)),
+            denominator=int(sig.group(2)),
+            quantum=args.quantum,
+        )
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(result['source_text'], encoding='utf-8')
+        print(
+            f"Created: {out_path} "
+            f"({result['note_count']} notes, {result['bar_count']} bars, "
+            f"confidence {result['confidence']:.2f})"
+        )
         return
     suffix_in=Path(args.score).suffix.lower()
     if suffix_in in ('.mtrack','.drum'):

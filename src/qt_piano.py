@@ -621,7 +621,14 @@ class KeyboardPanel(QWidget):
         self.record.setCheckable(True)
         self.record.setObjectName('RecordButton')
         self.record.toggled.connect(self._record)
-        record_group = control_group(self.record)
+        self.quantize_select = QComboBox()
+        self.quantize_select.setObjectName('RecordingQuantize')
+        self.quantize_select.setMaximumWidth(118)
+        self.quantize_select.setToolTip('录制转简谱时的最小量化网格（原始演奏 MIDI 始终保留精准时值）')
+        for label, value in (('常规 1/2拍', 0.5), ('精细 1/4拍', 0.25), ('超精细 1/8拍', 0.125)):
+            self.quantize_select.addItem(label, value)
+        self.quantize_select.setCurrentIndex(0)
+        record_group = control_group(self.record, self.quantize_select)
 
         self.devices = QComboBox()
         self.devices.setMinimumWidth(138)
@@ -787,11 +794,16 @@ class KeyboardPanel(QWidget):
             self.settings_dialog.close()
         self.toggle.setText(('⌄' if yes else '›')+'  钢琴键盘 · 演奏与录制')
 
+    def recording_quantum(self) -> float:
+        data = self.quantize_select.currentData()
+        return float(data) if data in (0.5, 0.25, 0.125) else 0.5
+
     def _record(self,yes):
         if yes and not self.editor.start_recording():
             self.record.blockSignals(True);self.record.setChecked(False);self.record.blockSignals(False)
             return
         if not yes:self.editor.finish_recording()
+        self.quantize_select.setEnabled(not yes)
         self.record.setText('■ 结束录制' if yes else '● 开始录制')
         self.record.setObjectName('RecordingActive' if yes else 'RecordButton')
         self.record.style().unpolish(self.record);self.record.style().polish(self.record)
