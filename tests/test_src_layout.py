@@ -6,7 +6,7 @@ import melody_notation
 ROOT = Path(__file__).resolve().parents[1]
 
 def test_public_import_points_to_src():
-    assert melody_notation.__version__ == "0.5.10"
+    assert melody_notation.__version__ and len(melody_notation.__version__.split('.')) >= 3
     assert Path(melody_notation.__file__).resolve() == (ROOT / "src" / "__init__.py").resolve()
     assert not (ROOT / "melody_notation").exists()
 

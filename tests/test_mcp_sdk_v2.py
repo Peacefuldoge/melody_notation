@@ -80,4 +80,5 @@ def test_mcp_dependency_only_allows_v2():
     for extra in ("mcp", "all"):
         requirements = [dep for dep in data["project"]["optional-dependencies"][extra] if dep.startswith("mcp")]
         assert requirements == ["mcp>=2,<3"]
-    assert data["project"]["version"] == "0.5.10"
+    from melody_notation import __version__
+    assert data["project"]["version"] == __version__
